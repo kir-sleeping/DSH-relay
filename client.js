@@ -156,7 +156,9 @@ window.__ModuleLoader__.load({
           h('li', { style: styles.helpItem },
             '放宽权限（提高级别、重置凭证）会弹一次系统确认框；收紧（降低级别、禁止）立即生效，不弹窗。'),
           h('li', { style: styles.helpItem },
-            '拿不准就留在 1 级，先看着它跑几次再决定。')))
+            '拿不准就留在 1 级，先看着它跑几次再决定。'),
+          h('li', { style: styles.helpItem },
+            '应用可以把消息投递到你的**任意会话**（比如你正在聊的那个）。弹窗里会写明投递到哪个会话；3 级不弹窗。')))
 
       return h('div', null,
         h('div', { style: styles.header },

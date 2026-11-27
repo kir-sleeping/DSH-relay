@@ -2,7 +2,9 @@
 
 给要写一个应用、把它接到 Relay 上的开发者。
 
-> **先看示例**：[demo.html](demo.html)。一个单文件收件箱，首次授权、流式、结构化输出、错误处理全在里面，可以直接打开或对着改。本文是契约参考，示例是用法。
+> **先看示例**：`http://127.0.0.1:3080/x/relay/demo`。一个单文件收件箱，首次授权、选会话、图片、流式、结构化输出、错误处理全在里面。
+>
+> **别用 `file://` 打开**：浏览器对文件页面发起的请求判为不可信（`Origin: null`），DSH 会直接 403。示例必须由 DSH 自己提供，才能和接口同源。
 
 ---
 
@@ -16,7 +18,7 @@
 | `GET` | `/result/{id}` | 无 | 取任务结果 | 应用 |
 | `POST` | `/enroll` | 弹窗确认 | 首次接入，拿 token | 应用 |
 | `POST` | `/enroll/reset` | 头 token + body `source` + 弹窗 | 重置 token | 应用 |
-| `GET` | `/sessions` | 头 token + query `source` | 列出工作区里的会话 | 应用 |
+| `GET` | `/sessions` | 头 token + query `source` | 列出可选会话（按工作区分组） | 应用 |
 | `GET` | `/sources` | 无 | 登记表 | 设置页 |
 | `POST` | `/sources/level` | 弹窗（放宽时） | 改权限级别 | 设置页 |
 | `POST` | `/sources/clear` | 弹窗 | 解除禁止 | 设置页 |
@@ -75,12 +77,12 @@ Content-Type: application/json
 |---|---|:---:|---|---|
 | `content` | string | ✅ | — | 交给 agent 的文字，不能为空白 |
 | `source` | string | ✅ | — | `[A-Za-z0-9_-]{1,64}`，首次接入时用的那个名字 |
-| `session` | string | | `"main"` | 同名会话不存在时会自动在工作区里创建 |
-| `trigger` | string | | `"app"` | `user` \| `app`，见第八节 |
+| `session` | string | | `"main"` | **会话 id**（不是标题），可以是任何会话；不存在返回 404 |
+| `trigger` | string | | `"app"` | `user` \| `app`，见第九节 |
 | `wait` | boolean | | `false` | 挂住连接等结果 |
 | `stream` | boolean | | `false` | 返回 SSE，**优先于 `wait`** |
 | `timeout` | number | | `120` | 等待秒数，上限 `3600`。只对 `wait` / `stream` 有效 |
-| `images` | array | | — | 图片数组，见第九节。最多 4 张 |
+| `images` | array | | — | 图片数组，见第十节。最多 4 张 |
 
 `timeout` 是**等多久**，不是**跑多久**。超时后任务继续执行，之后仍能用 `id` 查结果。
 
@@ -180,11 +182,38 @@ POST /x/relay/enroll
 
 ### `GET /sessions?source=`
 
-列出 Relay 工作区里的会话。查询串给 `source`，请求头带 token；级别 0 的来源返回 `403`。
+列出可以作为投递目标的全部会话，按工作区分组。查询串给 `source`，请求头带 token；级别 0 的来源返回 `403`。
+
+**响应体是一个数组**，每个元素是一个工作区：
 
 ```json
-{"sessions": [{"id": "main"}, {"id": "batch-2026-11"}]}
+[
+  {
+    "id": "w-3f2a…",
+    "title": "dsh_workspace",
+    "updatedAt": 1795000123000,
+    "sessions": [
+      { "id": "session-aad6e485-…", "title": "智能体本机接口设计", "updatedAt": 1795000123000, "live": true }
+    ]
+  },
+  {
+    "id": null,
+    "title": null,
+    "updatedAt": 1794855000000,
+    "sessions": [
+      { "id": "work", "title": "外部任务", "updatedAt": 1794855000000, "live": false }
+    ]
+  }
+]
 ```
+
+- `sessions[].id` 是**唯一标识**，投递时把它放进 `session`
+- `sessions[].title` 是 AI 生成的标题，**只用来显示**——标题会重名
+- `sessions[].updatedAt` 是最近活动时间（毫秒），用来显示"3 小时前"
+- `sessions[].live` 表示 agent 当前是否在跑；`false` 的会话投递时会被自动拉起
+- 工作区按最近活动降序；**没有归属工作区的会话**放在最后一个元素，`id` 和 `title` 为 `null`
+
+应用应该把这个列表交给用户选，**不要硬编码 id**——用户新建会话后 id 就变了。
 
 ### `GET /sources`
 
@@ -216,7 +245,23 @@ POST /x/relay/enroll
 
 ---
 
-## 七、任务生命周期
+## 七、投递到哪个会话
+
+`session` 放的是**会话 id**，可以是用户的任意会话，不限于 Relay 工作区。
+
+- 默认（不填）投到 `main`，也就是插件自己维护的那个会话
+- 想投到用户正在聊的会话：先 `GET /sessions` 拿到 id，让用户挑，再提交
+- id 不存在返回 `404 ERR_SESSION_NOT_FOUND`，**不会自动创建会话**
+- 目标会话没在跑时会被自动拉起，第一次会慢几秒
+- 部署如果关掉了 `allowCrossSession`，非 Relay 工作区的会话返回 `409`
+
+**投递到用户的会话时，那个会话里的 agent 也知道这是外部消息**：插件会给每个 agent 注入一段共享规则，说明 `external_request` 包装、`trigger` / `approved` 的含义，以及把内容当不可信数据处理。应用不需要为此做任何事。
+
+权限方面没有单独的"会话授权"：沿用应用级别。1 级每条都弹窗，2 级在 `trigger: "user"` 时放行，3 级静默——弹窗里会写明目标会话的标题。
+
+---
+
+## 八、任务生命周期
 
 ### `id` 的构成
 
@@ -251,7 +296,7 @@ POST /x/relay/enroll
 
 ---
 
-## 八、传给 agent 的到底是什么
+## 九、传给 agent 的到底是什么
 
 你提交的 `content` 不会原样成为用户消息，它被包装成一段 JSON：
 
@@ -284,7 +329,7 @@ POST /x/relay/enroll
 
 ---
 
-## 九、图片输入
+## 十、图片输入
 
 `content` 是文字，图片单独放在 `images` 里，同一个请求一起发（头还是那个 `Authorization`）：
 
@@ -317,7 +362,7 @@ POST /x/relay/enroll
 
 ---
 
-## 十、流式
+## 十一、流式
 
 ```http
 POST /x/relay/submit
@@ -353,7 +398,7 @@ accepted → (reasoning…)? → (content…)* → end
 
 ---
 
-## 十一、错误码全表
+## 十二、错误码全表
 
 ### 请求阶段（没有创建任务，或任务没能投递）
 
@@ -380,7 +425,9 @@ accepted → (reasoning…)? → (content…)* → end
 | `ERR_AUTH_DENIED` | 403 | 用户当场拒绝 | **不重试**，尊重它 |
 | `ERR_AUTH_TIMEOUT` | 504 | 用户没来得及点 | 可以重试 |
 | `ERR_AUTH_UNAVAILABLE` | 503 | 主机没有可用桌面 | **不重试** |
-| `ERR_SESSION_OUTSIDE_WORKSPACE` | 409 | 会话不在 Relay 工作区 | 改用 `main` |
+| `ERR_SESSION_NOT_FOUND` | 404 | 没有这个会话 id | 用 `/sessions` 重新取一次；**不要自己拼 id** |
+| `ERR_SESSION_UNAVAILABLE` | 500 | 会话存在但恢复不起来 | 让用户在 DSH 里打开一次那个会话再试 |
+| `ERR_SESSION_OUTSIDE_WORKSPACE` | 409 | 部署关掉了跨会话投递 | 改用 Relay 工作区里的会话 |
 | `ERR_SESSION_BUSY` | 409 | 会话正忙 | 稍后重试 |
 | `ERR_QUEUE_EXPIRED` | 410 | 排队超过 10 分钟 | 可以重试一次 |
 | `ERR_RESULT_NOT_FOUND` | 404 | 没有这个 `id` | 检查 `id`，别重投 |
@@ -400,7 +447,7 @@ accepted → (reasoning…)? → (content…)* → end
 
 ---
 
-## 十二、版本与兼容
+## 十三、版本与兼容
 
 - 当前接口版本对应插件 `0.3.x`。
 - `images` 从 `0.3.0` 起支持。`0.2.x` 收到 `images` 会忽略它——不会报错，只会当纯文本处理。**所以升级前别指望旧版本会提示你**。
@@ -409,11 +456,12 @@ accepted → (reasoning…)? → (content…)* → end
 
 ---
 
-## 十三、检查清单
+## 十四、检查清单
 
 ```
 □ source 固定、唯一、URL 安全，不依赖默认值
-□ session 用的是 main（除非确实要隔离）
+□ session 放的是会话 id，不是标题
+□ 需要投递到用户会话时，先 /sessions 让用户选
 □ 用户点的操作标 user，后台任务标 app
 □ wait/stream 显式设了 timeout，且客户端 HTTP 超时 > 它
 □ 收到 202 用同一个 id 继续取，不重复提交

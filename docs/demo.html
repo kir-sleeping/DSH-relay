@@ -157,6 +157,8 @@
     background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
   }
   .chat .body { white-space: pre-wrap; min-height: 22px; }
+  .chat .session-row { align-items: center; gap: 8px; margin-bottom: 10px; }
+  .chat .session-row select { flex: 1; min-width: 0; }
   .chat .preview { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
   .chat .thumb { position: relative; }
   .chat .thumb img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
@@ -206,6 +208,11 @@
   <div class="chat">
     <h2>随手问</h2>
     <div class="dim">这条走流式：回答边生成边显示，不用轮询。</div>
+    <div class="row session-row">
+      <label class="dim" for="sessionPick">投递到</label>
+      <select id="sessionPick"></select>
+      <button id="sessionRefresh" title="重新读取会话列表">刷新</button>
+    </div>
     <div class="row">
       <input id="chatInput" placeholder="问点什么…回车或点发送">
       <button id="chatPick">图片</button>
@@ -294,8 +301,8 @@ async function call(path, payload, token) {
 async function enroll() {
   const { status, body } = await call('/enroll', { source: CONFIG.source });
   if (status !== 200) {
-    // ERR_SOURCE_EXISTS 说明这个来源接过入了但本地凭证丢了：只能让用户去
-    // 「设置 → 应用权限」重置凭证，页面无法自救。
+    // ERR_SOURCE_EXISTS：来源已注册，但本页没有它的凭证（换了地址或清过缓存）。
+    // 页面无法自救——重置凭证不会把新凭证交给本页，只能在设置里删掉来源再重新授权。
     throw new RelayError(classify(status, body), status, body);
   }
   localStorage.setItem(CONFIG.storageKey, body.token);
@@ -402,7 +409,8 @@ async function streamAsk({ content, trigger, timeoutSec = 120, onDelta, images, 
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         content, source: CONFIG.source,
-        session: CONFIG.session, trigger, stream: true, timeout: timeoutSec,
+        session: sessionPick.value || CONFIG.session,
+      trigger, stream: true, timeout: timeoutSec,
         ...(images && images.length > 0 ? { images } : {}),
       }),
     });
@@ -761,6 +769,64 @@ const chatOut = document.getElementById('chatOut');
 const chatFile = document.getElementById('chatFile');
 const chatPreview = document.getElementById('chatPreview');
 
+// ----------------------------------------------------------------------------
+// 投递目标：列出用户的全部会话，按工作区分组，按最近活动排序。
+// 会话 id 是唯一标识，标题只用来显示——标题会重名。
+// ----------------------------------------------------------------------------
+const sessionPick = document.getElementById('sessionPick');
+
+function ago(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return `${Math.floor(diff / 86_400_000)} 天前`;
+}
+
+async function loadSessions() {
+  try {
+    const token = await getToken();
+    // 这个接口返回的是"工作区数组"，每个工作区下面挂它的会话。
+    // 注意 call() 回的是 { status, body }，body 才是数组。
+    const { status, body: groups } = await call(
+      `/sessions?source=${encodeURIComponent(CONFIG.source)}`, undefined, token,
+    );
+    if (status !== 200 || !Array.isArray(groups)) {
+      throw new RelayError('list', status, { code: 'ERR_SESSION_LIST', message: `读取会话列表失败（${status}）` });
+    }
+    sessionPick.innerHTML = '';
+    const previous = sessionPick.value;
+    for (const group of groups) {
+      const box = document.createElement('optgroup');
+      box.label = group.title || '未归类';
+      for (const session of group.sessions) {
+        const option = document.createElement('option');
+        option.value = session.id;
+        const name = session.title || session.id.slice(0, 12);
+        option.textContent = `${name} · ${ago(session.updatedAt)}${session.live ? ' · 进行中' : ''}`;
+        box.append(option);
+      }
+      if (box.children.length > 0) sessionPick.append(box);
+    }
+    if (previous) sessionPick.value = previous;
+    if (!sessionPick.value) sessionPick.value = CONFIG.session;
+  } catch (error) {
+    console.error('[relay] 读取会话列表失败', error);
+    sessionPick.innerHTML = `<option value="${CONFIG.session}">${CONFIG.session}</option>`;
+
+    // 最常见的一种：页面换了地址（比如从 file:// 改成 http://），
+    // localStorage 是按来源隔离的，旧凭证读不到；而这个来源在插件那边已经注册过，
+    // 又不能重复申请。给出能照做的步骤，别让人对着一个空的列表猜。
+    const code = error && error.body && error.body.code;
+    document.getElementById('chatError').textContent = code === 'ERR_SOURCE_EXISTS'
+      ? `本页没有凭证，而来源「${CONFIG.source}」已经接入过。请到 设置 → 应用权限 里删除它，然后刷新本页重新授权。`
+      : `读取会话列表失败：${error && error.message ? error.message : error}`;
+  }
+}
+
+document.getElementById('sessionRefresh').onclick = () => loadSessions();
+
 // 最多 4 张，和 Host 的限制一致；本地先拦，别让用户白等一个注定失败的请求。
 let chatImages = [];
 const MAX_IMAGES = 4;
@@ -869,6 +935,8 @@ chatInput.addEventListener('keydown', (event) => {
 renderList();
 renderReader();
 refreshStatus();
+// 会话列表要等凭证就绪，失败了也不影响主流程
+loadSessions();
 </script>
 </body>
 </html>

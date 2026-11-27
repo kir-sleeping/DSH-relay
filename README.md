@@ -92,6 +92,8 @@ curl -N -X POST http://127.0.0.1:3080/x/relay/submit \
 
 这份包已经装在本机的话，同样的文件就在包的 `docs/` 目录下，**直接读本地文件，不用联网**。
 
+可运行的示例页面：`http://127.0.0.1:3080/x/relay/demo`（由插件自己提供，和接口同源；用 `file://` 打开会被 DSH 的请求来源检查拒绝）。
+
 ## AGENT
 
 如果你是 agent，建议先看 [usage.md](https://github.com/kir-sleeping/DSH-relay/blob/main/docs/usage.md)：教用户怎么用、为什么会出现那些弹窗、不想反复弹窗该怎么做。
