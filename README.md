@@ -5,7 +5,7 @@
 
 dsh-relay 是一个 DSH 入口中继器，把 DSH 的调用能力开放给本机应用。
 
-让你的任何应用轻松接入 DSH。
+让你的任何应用轻松调用 DSH。
 
 应用不需要内置 AI、不需要自己管会话、不需要理解 agent 的内部结构——像调一个普通 HTTP API 一样把任务交出去，拿回结果。所有调用共享同一份上下文，所以 agent 在邮件应用里知道你在便签里写过什么。
 
@@ -64,19 +64,21 @@ dsh plugin add @kir_sleeping/dsh-relay
 
 ```bash
 # 1. 申请凭证。这一步会在主机上弹系统确认框，用户点「允许」才继续
-curl -s -X POST http://127.0.0.1:3080/x/relay/fingerprint \
+curl -s -X POST http://127.0.0.1:3080/x/relay/enroll \
   -H 'Content-Type: application/json' -d '{"source":"my-app"}'
-# → {"source":"my-app","fingerprint":"…","level":1}
+# → {"source":"my-app","token":"…","level":1}
 
-# 2. 提交
+# 2. 提交。token 放头里，source 在 body
 curl -s -X POST http://127.0.0.1:3080/x/relay/submit \
   -H 'Content-Type: application/json' \
-  -d '{"content":"请只回复 OK","source":"my-app","fingerprint":"…","trigger":"user","wait":true}'
+  -H 'Authorization: Bearer <token>' \
+  -d '{"content":"请只回复 OK","source":"my-app","trigger":"user","wait":true,"timeout":60}'
 
 # 3. 或者流式
 curl -N -X POST http://127.0.0.1:3080/x/relay/submit \
   -H 'Content-Type: application/json' \
-  -d '{"content":"介绍一下这个项目","source":"my-app","fingerprint":"…","trigger":"user","stream":true}'
+  -H 'Authorization: Bearer <token>' \
+  -d '{"content":"介绍一下这个项目","source":"my-app","trigger":"user","stream":true,"timeout":120}'
 ```
 
 ## 文档
@@ -88,6 +90,8 @@ curl -N -X POST http://127.0.0.1:3080/x/relay/submit \
 | [docs/reference.md](https://github.com/kir-sleeping/DSH-relay/blob/main/docs/reference.md) | 改插件的人 | 内部结构、不变式、扩展点 |
 | [docs/demo.html](https://github.com/kir-sleeping/DSH-relay/blob/main/docs/demo.html) | 写外部接入的人 | 可运行的单文件示例：收件箱 + 每日小报 + 流式对话 |
 
+这份包已经装在本机的话，同样的文件就在包的 `docs/` 目录下，**直接读本地文件，不用联网**。
+
 ## AGENT
 
 如果你是 agent，建议先看 [usage.md](https://github.com/kir-sleeping/DSH-relay/blob/main/docs/usage.md)：教用户怎么用、为什么会出现那些弹窗、不想反复弹窗该怎么做。
@@ -96,7 +100,7 @@ curl -N -X POST http://127.0.0.1:3080/x/relay/submit \
 
 ---
 
-> 本 README 随包分发；其余文档在仓库的 `docs/` 目录，不在 npm 包里，所以上面的链接都指向 GitHub。
+> 本 README 和 `docs/` 都随包分发。上面的链接指向 GitHub，是为了在 npm 页面上点得开；本机装好后直接读文件更快。
 
 ## License
 

@@ -115,16 +115,16 @@ window.__ModuleLoader__.load({
           h('select', {
             style: styles.select,
             value: String(row.level),
-            disabled: busy || !row.hasFingerprint,
+            disabled: busy || !row.hasToken,
             onChange: (event) => {
               const level = Number(event.currentTarget.value)
               if (level !== row.level) run('/sources/level', { source: row.source, level })
             },
           }, LEVELS.map((option) => h('option', { key: option.value, value: String(option.value) }, option.label)))),
-        h('td', { style: styles.td }, row.hasFingerprint ? '已持有' : '—'),
+        h('td', { style: styles.td }, row.hasToken ? '已持有' : '—'),
         h('td', { style: styles.td },
           h('div', { style: styles.actions },
-            row.hasFingerprint
+            row.hasToken
               ? h('button', { style: styles.button, disabled: busy, onClick: () => run('/sources/reset', { source: row.source }) }, '重置凭证')
               : h('button', { style: styles.button, disabled: busy, onClick: () => run('/sources/clear', { source: row.source }) }, '解除禁止'),
             h('button', { style: styles.button, disabled: busy, onClick: () => run('/sources/delete', { source: row.source }) }, '删除')))))

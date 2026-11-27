@@ -22,14 +22,16 @@
  * 工作区里的会话自动成为可被外部调用的会话，agent 关于外部调用的长期记忆也写在同一处。
  *
  * 端点（前缀可配置，默认 /x/relay）：
- *   POST /submit           提交任务
+ *   POST /enroll           首次接入，弹窗授权后发 token
+ *   POST /enroll/reset     换发 token
+ *   POST /submit           提交任务（头里带 Authorization: Bearer <token>）
  *   GET  /result/{id}      取结果
  *   GET  /sessions         列出外部会话
  *   GET  /health           健康检查
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { confirm } from './native-dialog.js'
@@ -48,6 +50,9 @@ const MAX_BODY_BYTES = 1024 * 1024
 /** submit 要收图片，单独放宽；其它路由维持 1MB。 */
 const MAX_SUBMIT_BODY_BYTES = 12 * 1024 * 1024
 
+/** 不给 timeout 时的等待上限；不给默认值会挂到任务跑完（最长 maxWaitMs）。 */
+const DEFAULT_TIMEOUT_MS = 120_000
+
 const MAX_IMAGES = 4
 const MAX_IMAGE_BASE64 = 8 * 1024 * 1024
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -56,6 +61,33 @@ const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif
 const SOURCE_PREFIX = 'relay/'
 
 const LEVELS = new Set([0, 1, 2, 3])
+
+/**
+ * 每次现读 package.json 的版本号。
+ *
+ * 不在模块顶层算一次：开发时插件重载不会重新执行模块体，顶层的值会停在
+ * 第一次加载时的版本，health 就报旧号。
+ */
+function pluginVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * 从 `Authorization: Bearer <token>` 里取凭证。
+ *
+ * 凭证放头里是为了以后上云时能过反向代理做统一脱敏；source 留在 body，
+ * 它只是给人看的标签，不是密钥。
+ */
+function bearerToken(req) {
+  const raw = req.headers && req.headers.authorization
+  if (typeof raw !== 'string') return null
+  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim())
+  return match === null ? null : match[1]
+}
 
 const DEFAULTS = {
   pathPrefix: '/x/relay',
@@ -217,9 +249,9 @@ export function apply(ctx, config) {
     try {
       const payload = decodePayload(await ctx.credentials.readRecord(recordKey(source)))
       const level = Number.isInteger(payload.level) && LEVELS.has(payload.level) ? payload.level : 1
-      const fingerprint = typeof payload.fingerprint === 'string' ? payload.fingerprint : null
-      if (payload.level === undefined && fingerprint === null) return undefined
-      return { level, fingerprint }
+      const token = typeof payload.token === 'string' ? payload.token : null
+      if (payload.level === undefined && token === null) return undefined
+      return { level, token }
     } catch {
       return undefined
     }
@@ -228,7 +260,7 @@ export function apply(ctx, config) {
   async function writeSource(source, value) {
     await ctx.credentials.modifyRecord(recordKey(source), async () => ({
       kind: 'grant',
-      payload: { fingerprint: value.fingerprint ?? null, level: value.level },
+      payload: { token: value.token ?? null, level: value.level },
     }))
   }
 
@@ -246,13 +278,13 @@ export function apply(ctx, config) {
       rows.push({
         source,
         level: Number.isInteger(payload.level) && LEVELS.has(payload.level) ? payload.level : 1,
-        hasFingerprint: typeof payload.fingerprint === 'string',
+        hasToken: typeof payload.token === 'string',
       })
     }
     return rows.sort((left, right) => left.source.localeCompare(right.source))
   }
 
-  function newFingerprint() {
+  function newToken() {
     return randomBytes(32).toString('base64url')
   }
 
@@ -287,7 +319,7 @@ export function apply(ctx, config) {
     if (existing && existing.level === 0) {
       return { ok: false, status: 403, code: 'ERR_ACCESS_DENIED', message: '这个来源处于禁止名单。' }
     }
-    if (existing && existing.fingerprint !== null) {
+    if (existing && existing.token !== null) {
       return { ok: false, status: 409, code: 'ERR_SOURCE_EXISTS', message: '这个来源已经接过入了。' }
     }
 
@@ -296,20 +328,32 @@ export function apply(ctx, config) {
     )
     if (answer.reason !== 'answered') return dialogFailure(answer)
     if (!answer.allowed) {
-      await writeSource(source, { fingerprint: null, level: 0 })
+      await writeSource(source, { token: null, level: 0 })
       return { ok: false, status: 403, code: 'ERR_ACCESS_DENIED', message: '用户拒绝了这个来源。' }
     }
 
-    const fingerprint = newFingerprint()
-    await writeSource(source, { fingerprint, level: 1 })
-    return { ok: true, data: { source, fingerprint, level: 1 } }
+    const token = newToken()
+    await writeSource(source, { token, level: 1 })
+    return { ok: true, data: { source, token, level: 1 } }
   }
 
-  async function verifyCredential(source, given) {
+  async function authenticate(source, token) {
     const record = await readSource(source)
-    if (!record || record.fingerprint === null) return { ok: false, record: null }
-    if (!sameSecret(record.fingerprint, given)) return { ok: false, record: null }
+    // 未接入和凭证不符要分开报：前者让应用去申请，后者让应用去重读或重置
+    if (record === undefined || record.token === null) return { ok: false, reason: 'unknown' }
+    if (!sameSecret(record.token, token)) return { ok: false, reason: 'mismatch' }
     return { ok: true, record }
+  }
+
+  /** 把认证失败翻成统一响应；两种情况给不同的下一步。 */
+  function failAuth(res, reason, origin) {
+    if (reason === 'mismatch') {
+      fail(res, 401, 'ERR_TOKEN_MISMATCH',
+        '凭证与该来源不匹配。换过凭证就重新读取应用保存的那份；丢失的话在设置里重置。', origin)
+      return
+    }
+    fail(res, 401, 'ERR_SOURCE_UNKNOWN',
+      '这个来源还没接入，请先调用 POST /enroll 申请凭证。', origin)
   }
 
   /**
@@ -996,17 +1040,22 @@ export function apply(ctx, config) {
     }
   }
 
-  async function handleFingerprintReset(req, res, origin) {
+  async function handleEnrollReset(req, res, origin) {
     const body = await readObject(req, res, origin)
     if (body === undefined) return
-    if (!validSourceField(body.source) || typeof body.fingerprint !== 'string') {
-      fail(res, 401, 'ERR_INPUT_FINGERPRINT', '需要 source 和当前凭证。', origin)
+    if (!validSourceField(body.source)) {
+      fail(res, 400, 'ERR_SOURCE', 'source 必须是 1-64 位字母、数字、下划线或连字符。', origin)
+      return
+    }
+    const token = bearerToken(req)
+    if (token === null) {
+      fail(res, 401, 'ERR_INPUT_TOKEN', '缺少凭证。请求头要带 Authorization: Bearer <token>。', origin)
       return
     }
     try {
-      const verified = await verifyCredential(body.source, body.fingerprint.trim())
+      const verified = await authenticate(body.source, token)
       if (!verified.ok) {
-        fail(res, 401, 'ERR_INPUT_FINGERPRINT', '来源与凭证不匹配。', origin)
+        failAuth(res, verified.reason, origin)
         return
       }
       const answer = await askUser(`应用「${body.source}」请求更换凭证，是否允许？`)
@@ -1019,9 +1068,9 @@ export function apply(ctx, config) {
         fail(res, 403, 'ERR_AUTH_DENIED', '用户拒绝更换凭证。', origin)
         return
       }
-      const fingerprint = newFingerprint()
-      await writeSource(body.source, { fingerprint, level: verified.record.level })
-      sendJson(res, 200, { source: body.source, fingerprint }, origin)
+      const token = newToken()
+      await writeSource(body.source, { token, level: verified.record.level })
+      sendJson(res, 200, { source: body.source, token }, origin)
     } catch (error) {
       fail(res, 500, 'ERR_INTERNAL', error && error.message ? String(error.message) : '凭证轮换失败。', origin)
     }
@@ -1044,7 +1093,7 @@ export function apply(ctx, config) {
     }
     try {
       const record = await readSource(body.source)
-      if (!record || record.fingerprint === null) {
+      if (!record || record.token === null) {
         fail(res, 409, 'ERR_SOURCE_NOT_ONBOARDED', '这个来源还没有凭证。', origin)
         return
       }
@@ -1063,7 +1112,7 @@ export function apply(ctx, config) {
           return
         }
       }
-      await writeSource(body.source, { fingerprint: record.fingerprint, level: body.level })
+      await writeSource(body.source, { token: record.token, level: body.level })
       sendJson(res, 200, { source: body.source, level: body.level }, origin)
     } catch (error) {
       fail(res, 500, 'ERR_INTERNAL', error && error.message ? String(error.message) : '修改级别失败。', origin)
@@ -1079,7 +1128,7 @@ export function apply(ctx, config) {
     }
     try {
       const record = await readSource(body.source)
-      if (!record || record.fingerprint !== null || record.level !== 0) {
+      if (!record || record.token !== null || record.level !== 0) {
         fail(res, 409, 'ERR_SOURCE_NOT_FOUND', '没有可解除的禁止记录。', origin)
         return
       }
@@ -1188,7 +1237,7 @@ export function apply(ctx, config) {
       return
     }
 
-    const source = body.source === undefined ? 'external' : body.source
+    const source = body.source
     if (typeof source !== 'string' || !NAME_PATTERN.test(source)) {
       fail(res, 400, 'ERR_SOURCE', 'source 必须是 1-64 位字母、数字、下划线或连字符。', origin)
       return
@@ -1206,17 +1255,18 @@ export function apply(ctx, config) {
       return
     }
 
-    const fingerprint = body.fingerprint
-    if (typeof fingerprint !== 'string' || fingerprint.trim() === '') {
-      fail(res, 401, 'ERR_INPUT_FINGERPRINT', '缺少凭证，请先通过 POST /fingerprint 申请。', origin)
+    const token = bearerToken(req)
+    if (token === null) {
+      fail(res, 401, 'ERR_INPUT_TOKEN',
+        '缺少凭证。请求头要带 Authorization: Bearer <token>，token 通过 POST /enroll 申请。', origin)
       return
     }
 
     let gate
     try {
-      const verified = await verifyCredential(source, fingerprint.trim())
+      const verified = await authenticate(source, token)
       if (!verified.ok) {
-        fail(res, 401, 'ERR_INPUT_FINGERPRINT', '来源与凭证不匹配。', origin)
+        failAuth(res, verified.reason, origin)
         return
       }
       gate = await admitMessage(
@@ -1232,7 +1282,7 @@ export function apply(ctx, config) {
       return
     }
 
-    let timeoutMs = cfg.maxWaitMs
+    let timeoutMs = Math.min(DEFAULT_TIMEOUT_MS, cfg.maxWaitMs)
     if (body.timeout !== undefined) {
       const seconds = Number(body.timeout)
       if (!Number.isFinite(seconds) || seconds <= 0) {
@@ -1362,7 +1412,7 @@ export function apply(ctx, config) {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
     res.setHeader('Access-Control-Max-Age', '600')
     res.end()
   }
@@ -1385,17 +1435,17 @@ export function apply(ctx, config) {
     }
 
     if (rest === '/health' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true }, origin)
+      sendJson(res, 200, { ok: true, version: pluginVersion() }, origin)
       return
     }
 
-    if (rest === '/fingerprint' && req.method === 'POST') {
+    if (rest === '/enroll' && req.method === 'POST') {
       await handleEnroll(req, res, origin)
       return
     }
 
-    if (rest === '/fingerprint/reset' && req.method === 'POST') {
-      await handleFingerprintReset(req, res, origin)
+    if (rest === '/enroll/reset' && req.method === 'POST') {
+      await handleEnrollReset(req, res, origin)
       return
     }
 
@@ -1422,14 +1472,19 @@ export function apply(ctx, config) {
     if (rest === '/sessions' && req.method === 'GET') {
       const query = url.searchParams
       const givenSource = query.get('source')
-      const givenFingerprint = query.get('fingerprint')
-      if (typeof givenSource !== 'string' || typeof givenFingerprint !== 'string') {
-        fail(res, 401, 'ERR_INPUT_FINGERPRINT', '会话列表需要 source 和 fingerprint。', origin)
+      const token = bearerToken(req)
+      if (typeof givenSource !== 'string' || token === null) {
+        fail(res, 401, 'ERR_INPUT_TOKEN',
+          '会话列表需要在查询串里给 source，并在请求头带 Authorization: Bearer <token>。', origin)
         return
       }
-      const verified = await verifyCredential(givenSource, givenFingerprint)
-      if (!verified.ok || verified.record.level === 0) {
-        fail(res, 401, 'ERR_INPUT_FINGERPRINT', '来源与凭证不匹配。', origin)
+      const verified = await authenticate(givenSource, token)
+      if (!verified.ok) {
+        failAuth(res, verified.reason, origin)
+        return
+      }
+      if (verified.record.level === 0) {
+        fail(res, 403, 'ERR_ACCESS_DENIED', '这个来源处于禁止名单。', origin)
         return
       }
       const ids = new Set(knownSessions)
@@ -1479,6 +1534,9 @@ export function apply(ctx, config) {
       kind: 'prefix',
       path: prefix,
       handler: route,
+      // DSH 0.2.3 起路由默认要求登录态，外部应用没有那套会话，必须显式放开。
+      // 鉴权由插件自己做：Authorization: Bearer <token> + body 里的 source 配对。
+      auth: 'anonymous',
     })
 
     return () => {

@@ -24,7 +24,7 @@
 POST /submit
   │
   ├─ 校验字段（content / source / session / trigger / timeout）
-  ├─ 验凭证 ── 失败 401，不查 session、不生成编号
+  ├─ 验凭证（头里的 token + body 的 source 配对）── 失败 401，不查 session、不生成编号
   ├─ 读级别，判断要不要弹窗
   │    └─ 需要确认 → 原生弹窗排队 → 允许/拒绝/超时
   ├─ 解析会话：get → resume → create（统一在工作区里）
@@ -90,11 +90,12 @@ turn 在进入 step 之前就失败时（例如没有可用模型），日志里
 
 ## 5. 存储
 
-**凭证**：`ctx.credentials` 的一条 `grant` 记录，key 为 `relay/<source>`，payload 为 `{fingerprint, level}`。
+**凭证**：`ctx.credentials` 的一条 `grant` 记录，key 为 `relay/<source>`，payload 为 `{token, level}`。字段名、接口字段、设置页显示统一叫 token，没有第二套叫法。
 
 - `modifyRecord` 是独占读改写，轮换凭证不会丢写。
 - `listRecords` 过滤 `relay/` 前缀即得登记表。
-- 指纹比较用 `timingSafeEqual`，长度不等直接 false。
+- token 比较用 `timingSafeEqual`，长度不等直接 false。
+- 认证失败分两种：来源没记录报 `ERR_SOURCE_UNKNOWN`，记录在但 token 不符报 `ERR_TOKEN_MISMATCH`。别合并——前者该让应用重新申请，后者该让它重读或重置。
 
 **会话与工作区**：会话 id 就是外部会话名，`cwd` 指向工作区目录。首次创建时以 `wx`（不存在才写）方式播种 `AGENTS.md`，内容解释包装字段、`trigger` 语义和不可信内容的处理方式；用户改过之后不覆盖。工作区里的会话自动可被外部调用——判断依据是 header 的 `cwd` 等于工作区路径，不依赖"是不是插件亲手创建的"。工作区外的会话一律 409。
 

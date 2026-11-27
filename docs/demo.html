@@ -34,11 +34,12 @@
 
   ── 后端契约（只列本页用到的） ──────────────────────────────────────────────
 
-  POST /fingerprint        {source}
+  POST /enroll             {source} → 返回 token
     首次接入。会在主机上弹出系统确认框，用户点「允许」才返回凭证。
     阻塞最长 60 秒，所以这个请求的 fetch 不能设置太短的超时。
 
-  POST /submit             {content, source, fingerprint, session, trigger, wait, timeout}
+  POST /submit             {content, source, session, trigger, wait, timeout}
+                           头：Authorization: Bearer <token>
     wait=true   → 200 {type:"final", content} | 202 {id,status:"pending"} | 410
     stream=true → text/event-stream，事件见下面 streamAsk()
     失败        → 4xx/5xx + {code, message}
@@ -257,12 +258,17 @@ function classify(status, body) {
   return 'request';
 }
 
-async function call(path, payload) {
+async function call(path, payload, token) {
+  // 凭证走 Authorization 头，source 留在 body —— 前者是密钥，后者是给人看的标签。
+  const headers = {};
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
+  if (typeof token === 'string' && token !== '') headers.Authorization = `Bearer ${token}`;
+
   let response;
   try {
     response = await fetch(CONFIG.base + path, {
       method: payload === undefined ? 'GET' : 'POST',
-      headers: payload === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
   } catch {
@@ -286,18 +292,18 @@ async function call(path, payload) {
 // 注意：申请接口会阻塞到用户点完（最长 60 秒），所以这里不能套用短超时。
 // ============================================================================
 async function enroll() {
-  const { status, body } = await call('/fingerprint', { source: CONFIG.source });
+  const { status, body } = await call('/enroll', { source: CONFIG.source });
   if (status !== 200) {
     // ERR_SOURCE_EXISTS 说明这个来源接过入了但本地凭证丢了：只能让用户去
     // 「设置 → 应用权限」重置凭证，页面无法自救。
     throw new RelayError(classify(status, body), status, body);
   }
-  localStorage.setItem(CONFIG.storageKey, body.fingerprint);
+  localStorage.setItem(CONFIG.storageKey, body.token);
   await refreshStatus();
-  return body.fingerprint;
+  return body.token;
 }
 
-async function fingerprint() {
+async function getToken() {
   const cached = localStorage.getItem(CONFIG.storageKey);
   return cached || await enroll();
 }
@@ -332,17 +338,16 @@ function dropCredential() {
 // streamAsk() 走 SSE，适合用户主动请求：边生成边显示，用户在看。
 // ============================================================================
 async function submit({ content, trigger, wait, stream, timeoutSec }) {
-  const print = await fingerprint();
+  const token = await getToken();
   const payload = {
     content,
     source: CONFIG.source,
-    fingerprint: print,
     session: CONFIG.session,
     trigger,                                   // "user" | "app"
     timeout: timeoutSec,
     ...(stream ? { stream: true } : { wait: true }),
   };
-  return call('/submit', payload);
+  return call('/submit', payload, token);
 }
 
 async function pollResult(id) {
@@ -389,14 +394,14 @@ async function ask({ content, trigger, timeoutSec = 120, retryCredential = true 
 }
 
 async function streamAsk({ content, trigger, timeoutSec = 120, onDelta, images, retryCredential = true }) {
-  const print = await fingerprint();
+  const token = await getToken();
   let response;
   try {
     response = await fetch(CONFIG.base + '/submit', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
-        content, source: CONFIG.source, fingerprint: print,
+        content, source: CONFIG.source,
         session: CONFIG.session, trigger, stream: true, timeout: timeoutSec,
         ...(images && images.length > 0 ? { images } : {}),
       }),
