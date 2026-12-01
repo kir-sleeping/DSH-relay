@@ -121,7 +121,42 @@ turn 在进入 step 之前就失败时（例如没有可用模型），日志里
 
 ---
 
-## 7. 调试
+## 7. 跨会话工具（agent 通信）
+
+默认关闭。开关在设置页（`GET/POST /x/relay/agent-tools`），值存在
+`~/.dsh/relay/settings.json` 的 `agentMessaging` 字段；配置文件里的
+`allowAgentMessaging` 只是默认值，用户拨过开关之后以文件为准。
+
+**三个工具**：`relay_sessions`（列会话，可单查）、`relay_send`（投递）、
+`relay_result`（取异步结果）。工具挂在 **agent 自己的作用域**（`agent.ctx.tools`），
+不是全局注册——只有开着开关创建/恢复的 agent 才有，会话销毁或插件卸载时回收。
+
+**消息包装**是另一种类型：
+
+```json
+{"type":"agent_message","from":"<来源会话 id>","hop":1,"trace":"<uuid>","content":"…"}
+```
+
+**hop 的计数方式**（传递式，不追溯全链）：
+
+- 写入：`agent/inbox/claimed` 时解析包装，把 `hop` / `trace` 记进
+  `hopBySession` / `traceBySession`（用户直接输入记 0，并清掉 trace）
+- 读取：`relay_send` 执行时 `nextHop = (当前会话的 hop ?? 0) + 1`
+- 超过 `maxAgentHops`（默认 3）抛 `ERR_HOP_LIMIT`；trace 没有就新生成，有就原样透传
+- 插件重载会清空这两个 Map，hop 归零——它是防失控的软保险，不是安全边界
+
+**不排队**：`requireIdle()` 在投递前看 `agent.status`，不是 `idle` 就抛
+`ERR_SESSION_BUSY`（HTTP 与工具两条路径共用）。原来的排队只在检查与投递之间的
+极短窗口里还可能发生。
+
+**`reply_required: true`**：插件在 content 开头补一句"务必在任务完成后用
+relay_send 把最终答复发回给我（目标会话 id：…）"。同步等待（`wait: true`）
+**不加**这句——对方的最终回答本来就是工具结果，要求它再回传会造成互相等待。
+
+**归档会话**：`ctx.workspaceRegistry.archivedSessionIds` 是公开 getter，
+列表里直接过滤掉；投递到归档会话时 turn 会以 `blocked` 结束，文案提示取消归档。
+
+## 8. 调试
 
 **看一次调用到底传了什么**：会话日志里 `agent/inbox/spliced` 的 `inserted[].content[0].text` 就是包装后的 JSON。
 
@@ -145,11 +180,12 @@ for (let i = 0; i < buf.length - 3; i += 1) {
 
 ---
 
-## 8. 改动前后必查
+## 9. 改动前后必查
 
 ```
 □ node --check index.js native-dialog.js client.js
 □ 重载插件后 /health 正常
+□ 会话忙时提交 → 409（不再排队）
 □ 无凭证提交 → 401
 □ 凭证正确 + 级别 3 → 正常返回
 □ trigger 非法值 → 400

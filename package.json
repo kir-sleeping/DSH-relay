@@ -1,6 +1,6 @@
 {
   "name": "@kir_sleeping/dsh-relay",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Relays local application requests to a DeepSeek Harness agent over HTTP.",
   "license": "MIT",
   "author": "sleeping",
@@ -46,7 +46,7 @@
     "docs/demo.html"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.3-alpha.2 <0.3.0"
   },
   "publishConfig": {
     "access": "public"
